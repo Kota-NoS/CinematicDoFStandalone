@@ -359,6 +359,56 @@ bool CDoF::MenuFramework::TargetLockIconButton(const char* a_id, bool a_active, 
 	return a_available && pressed;
 }
 
+bool CDoF::MenuFramework::HighlightIconButton(const char* a_id, bool a_active)
+{
+	using ButtonFunction = bool (*)(const char*, ImVec2);
+	using GetFrameHeightFunction = float (*)();
+	using GetItemRectFunction = void (*)(ImVec2*);
+	using GetDrawListFunction = void* (*)();
+	using AddConvexPolyFilledFunction = void (*)(void*, const ImVec2*, int, std::uint32_t);
+
+	const auto button = Resolve<ButtonFunction>("igButton");
+	if (!button) {
+		return false;
+	}
+	const auto getItemMin = Resolve<GetItemRectFunction>("igGetItemRectMin");
+	const auto getItemMax = Resolve<GetItemRectFunction>("igGetItemRectMax");
+	const auto getFrameHeight = Resolve<GetFrameHeightFunction>("igGetFrameHeight");
+	const auto getDrawList = Resolve<GetDrawListFunction>("igGetWindowDrawList");
+	const auto addConvexPolyFilled = Resolve<AddConvexPolyFilledFunction>("ImDrawList_AddConvexPolyFilled");
+	const auto canDraw = getItemMin && getItemMax && getDrawList && addConvexPolyFilled;
+	const auto fallbackLabel = std::string(a_active ? "Light*" : "Light") + a_id;
+	const auto buttonSide = getFrameHeight ? std::max(getFrameHeight(), 1.0F) : 28.0F;
+	const auto pressed = button(canDraw ? a_id : fallbackLabel.c_str(), ImVec2{ buttonSide, buttonSide });
+	if (!canDraw) {
+		return pressed;
+	}
+
+	ImVec2 minimum{};
+	ImVec2 maximum{};
+	getItemMin(&minimum);
+	getItemMax(&maximum);
+	const auto center = ImVec2{ (minimum.x + maximum.x) * 0.5F, (minimum.y + maximum.y) * 0.5F };
+	const auto side = std::max(1.0F, std::min(maximum.x - minimum.x, maximum.y - minimum.y));
+	const auto white = 0xFFFFFFFFU;
+	const auto orange = 0xFF1F9EFFU;
+	const auto color = a_active ? orange : white;
+
+    if (auto* drawList = getDrawList()) {
+        const ImVec2 star[]{
+            {center.x,center.y-side*0.36F},{center.x+side*0.10F,center.y-side*0.10F},
+            {center.x+side*0.36F,center.y},{center.x+side*0.10F,center.y+side*0.10F},
+            {center.x,center.y+side*0.36F},{center.x-side*0.10F,center.y+side*0.10F},
+            {center.x-side*0.36F,center.y},{center.x-side*0.10F,center.y-side*0.10F}};
+        // Use convex triangles: a concave star is not a convex-fill primitive.
+        for (int i=0;i<8;++i) {
+            const ImVec2 triangle[]{center,star[i],star[(i+1)%8]};
+            addConvexPolyFilled(drawList,triangle,3,color);
+        }
+    }
+    return pressed;
+}
+
 bool CDoF::MenuFramework::DepthFrameIconButton(const char* a_id, bool a_active)
 {
 	using ButtonFunction = bool (*)(const char*, ImVec2);

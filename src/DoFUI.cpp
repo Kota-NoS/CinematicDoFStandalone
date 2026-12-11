@@ -17,6 +17,7 @@ namespace
 	SneakFocusSettings sneakFocusSettings{};
 	ModeSettings modeSettings{};
 	SilhouetteSettings silhouetteSettings{};
+    HighlightEffectsSettings highlightEffects{};
 	DepthFrameSettings depthFrameSettings{};
 	DepthFrameSettings photoFrameSettings{};
 	ExperimentalTransparencySettings experimentalTransparencySettings{};
@@ -30,10 +31,13 @@ namespace
 	{
 		kNone,
 		kDoF,
-		kSilhouette
+		kSilhouette,
+        kHighlights,
+        kHighlightsSub
 	};
 	HotkeyCaptureTarget hotkeyCaptureTarget{ HotkeyCaptureTarget::kNone };
 	MenuFramework::WindowInterface* silhouetteWindow{};
+    MenuFramework::WindowInterface* highlightsWindow{};
 	MenuFramework::WindowInterface* depthFrameWindow{};
 	MenuFramework::WindowInterface* focusPickerWindow{};
 	bool focusPickerActive{};
@@ -321,6 +325,7 @@ namespace
 		DoFRenderer::GetSingleton().SetSettings(uiSettings);
 		DoFRenderer::GetSingleton().SetModeSettings(modeSettings);
 		DoFRenderer::GetSingleton().SetSilhouetteSettings(silhouetteSettings);
+        DoFRenderer::GetSingleton().SetHighlightEffects(highlightEffects);
 		DoFRenderer::GetSingleton().SetDepthFrameSettings(ActiveDepthFrameSettings());
 		ApplyTargetFocus();
 		SetStatus("Live values changed (not saved).", "現在値を変更しました（INI未保存）。");
@@ -1415,7 +1420,7 @@ namespace
 				SaveTDMFocusSettings(tdmFocusSettings) &&
 				SaveSneakFocusSettings(sneakFocusSettings) &&
 				SaveModeSettings(modeSettings) &&
-				SaveSilhouetteSettings(silhouetteSettings) &&
+				SaveSilhouetteSettings(silhouetteSettings) && SaveHighlightEffectsSettings(highlightEffects) &&
 				SaveAllDepthFrameSettings() &&
 				SaveExperimentalTransparencySettings(experimentalTransparencySettings) &&
 				SaveInterfaceSettings(interfaceSettings)) {
@@ -1435,6 +1440,7 @@ namespace
 			sneakFocusSettings = LoadSneakFocusSettings();
 			modeSettings = LoadModeSettings();
 			silhouetteSettings = LoadSilhouetteSettings();
+    highlightEffects = LoadHighlightEffectsSettings();
 			depthFrameSettings = LoadDepthFrameSettings();
 			auto photoDefaults = depthFrameSettings;
 	photoDefaults.subjectBreakout = true;
@@ -1448,6 +1454,7 @@ namespace
 			DoFRenderer::GetSingleton().SetSettings(uiSettings);
 			DoFRenderer::GetSingleton().SetModeSettings(modeSettings);
 			DoFRenderer::GetSingleton().SetSilhouetteSettings(silhouetteSettings);
+        DoFRenderer::GetSingleton().SetHighlightEffects(highlightEffects);
 				DoFRenderer::GetSingleton().SetDepthFrameSettings(ActiveDepthFrameSettings());
 			ApplyExperimentalTransparency();
 			ApplyTargetFocus();
@@ -1708,7 +1715,11 @@ namespace
 					&uiSettings.disableInMenus,
 					"Skip DoF in the main menu, loading screens, and world/local maps.",
 					"タイトル・ロード・ワールドマップ・ローカルマップではDoFを停止します。");
-			MenuFramework::SeparatorText(Localized("Focus Details", "ピントの詳細"));
+            MenuFramework::SeparatorText(Localized("Focus Details", "ピントの詳細"));
+            changed |= CheckboxWithHelp("Reduce Near Blur When Player Is Offscreen", "プレイヤーが画面外なら手前ボケを抑える",
+                &targetFocusSettings.suppressOffscreenPlayerNearBlur,
+                "During automatic player tracking, fade out near blur when the player body leaves the screen. Does not detect occlusion. Preset values remain unchanged.",
+                "プレイヤー自動追従中、身体が画面外へ出たら手前ボケを滑らかに抑えます。遮蔽物は判定しません。プリセットの値は変更しません。");
 			changed |= CheckboxWithHelp(
 				"Use 1st-Person AF",
 				"一人称時は一人称画面AFを使用",
@@ -1736,6 +1747,12 @@ namespace
 			"会話中を含むすべてのDoF描画の主スイッチです。ホットキーも同じスイッチを切り替えます。");
 		RenderDoFHotkeyControl();
 		MenuFramework::SameLine();
+        if (MenuFramework::HighlightIconButton("##ToggleHighlights",highlightEffects.enabled)) {
+            if (highlightsWindow) highlightsWindow->isOpen=true;
+        }
+        MenuFramework::ItemTooltip(Localized("Open Highlights and Glow settings. Works with DoF off.",
+            "ハイライトと光のにじみの設定窓を開きます。DoFがOFFでも使用できます。"));
+        MenuFramework::SameLine();
 		if (MenuFramework::SilhouetteIconButton("##OpenSilhouettePhotoMode", silhouetteSettings.enabled)) {
 			if (silhouetteWindow) {
 				silhouetteWindow->isOpen = !silhouetteWindow->isOpen;
@@ -1879,7 +1896,7 @@ namespace
             changed = true;
         }
         changed |= CheckboxWithHelp(
-            "Subject Breakout", "被写体を枠の手前に出す", &frameAppearance.subjectBreakout,
+            "Pop Out of Frame", "被写体を枠の手前に出す", &frameAppearance.subjectBreakout,
 			"Uses the active tracked actor, or the player as a fallback, to cut the subject out of the frame with depth confirmation.",
 			"追跡中の人物を優先し、対象がなければプレイヤーを使います。深度でも確認して人物だけを枠の手前へ残します。");
         if (frameAppearance.subjectBreakout) {
@@ -1980,6 +1997,56 @@ namespace
 		RenderSilhouetteHotkeyControl();
 		return changed;
 	}
+
+    void __stdcall RenderHighlightsWindow()
+    {
+        std::scoped_lock lock(uiMutex);
+        const auto fontPushed = PushLocalizedFont();
+        bool open=true;
+        if (MenuFramework::Begin(Localized("Highlights and Glow##CDoFHighlights","ハイライトと光のにじみ##CDoFHighlights"), &open)) {
+            bool changed=CheckboxWithHelp("Enable Highlights and Glow","ハイライトと光のにじみを有効にする",&highlightEffects.enabled,
+                "Works with DoF off. These settings are independent from all lens presets.",
+                "DoFがOFFでも使用できます。レンズプリセットから独立した設定です。");
+                changed |= SliderWithHelp(
+                    "Reflection Highlight Boost", "反射ハイライトの強調", &highlightEffects.reflectionHighlightBoost, 0.0F, 1.0F, "%.2f",
+                    "Selectively boosts pixels above the brightness threshold, including focused reflections. Preserves colour ratios and limits total gain to 6x. Zero keeps the existing look. Bloom in your post-processing controls the surrounding glow.",
+                    "設定した明るさを超える部分だけを強調します。ピントが合った反射にも作用します。色の比率を保ち、増幅は最大6倍です。0で従来の表示になります。周囲への光のにじみは併用中のブルームにも左右されます。");
+                changed |= SliderWithHelp(
+                    "Highlight Glow", "ハイライトのにじみ", &highlightEffects.highlightGlowStrength, 0.0F, 4.0F, "%.2f",
+                    "Spreads isolated bright pixels into a soft halo, including focused lights. Uses three quarter-resolution passes. Zero disables the extra passes. Shares the reflection brightness threshold.",
+                    "周囲より明るい部分から柔らかな光を広げます。ピントが合った光にも作用します。低解像度の追加処理を3回使い、0で停止します。反射ハイライトと明るさの閾値を共有します。");
+                if (highlightEffects.highlightGlowStrength > 0.0F) {
+                    changed |= SliderWithHelp(
+                        "Highlight Glow Radius", "光のにじみの広がり", &highlightEffects.highlightGlowRadius, 8.0F, 80.0F, "%.0f px",
+                        "Glow extent at 1080p, scaled with render height. Higher values spread the same light more widely and reduce its peak.",
+                        "1080pを基準にした光の広がりです。描画解像度に合わせて調整します。大きいほど広く薄くなります。");
+                }
+                if (highlightEffects.reflectionHighlightBoost > 0.0F || highlightEffects.highlightGlowStrength > 0.0F) {
+                    changed |= SliderWithHelp(
+                        "Reflection Brightness Threshold", "反応する明るさ", &highlightEffects.reflectionHighlightThreshold, 0.5F, 8.0F, "%.2f",
+                        "Brightness below this value gets no additional reflection boost. Raise it to restrict the effect to intense HDR reflections. This is image brightness, not a material or reflection detector.",
+                        "この値以下の明るさには追加の強調をかけません。高くすると強いHDR反射へ絞れます。材質ではなく画面の明るさで判定するため、他の明るい物にも作用します。");
+                }
+
+            const auto mainLabel = std::string(Localized("Toggle shortcut: ","ON/OFFショートカット：")) +
+                (hotkeyCaptureTarget==HotkeyCaptureTarget::kHighlights ? Localized("Press a key...","キーを押してください...") : HotkeyName(hotkeySettings.toggleHighlightsKey)) + "##HighlightKey";
+            if (MenuFramework::Button(mainLabel.c_str())) BeginHotkeyCapture(HotkeyCaptureTarget::kHighlights);
+            const auto subLabel = std::string(Localized("Sub key (hold): ","サブキー（押しながら）：")) +
+                (hotkeyCaptureTarget==HotkeyCaptureTarget::kHighlightsSub ? Localized("Press a key...","キーを押してください...") : HotkeyName(hotkeySettings.highlightsSubKey)) + "##HighlightSubKey";
+            if (MenuFramework::Button(subLabel.c_str())) BeginHotkeyCapture(HotkeyCaptureTarget::kHighlightsSub);
+            MenuFramework::ItemTooltip(Localized("Hold the sub key, then press the shortcut. Unassigned means a single-key shortcut. Esc cancels; Backspace/Delete clears. Assignments save immediately.",
+                "サブキーを押しながらショートカットを押すと切り替わります。サブキー未設定なら単独キーで動作します。Escで中止、Backspace/Deleteで解除。キー設定は即保存します。"));
+            if (changed) DoFRenderer::GetSingleton().SetHighlightEffects(highlightEffects);
+            if (MenuFramework::Button(Localized("Save Startup Settings","次回起動設定を保存"))) {
+                if (SaveHighlightEffectsSettings(highlightEffects)) SetStatus("Saved independent highlight settings.","光の独立設定を保存しました。");
+                else SetStatus("Could not save highlight settings.","光の設定を保存できませんでした。");
+            }
+            MenuFramework::Text(interfaceSettings.japanese ? statusTextJapanese.c_str() : statusTextEnglish.c_str());
+        }
+        MenuFramework::End();
+        if (!open && highlightsWindow) highlightsWindow->isOpen=false;
+        if (fontPushed) MenuFramework::PopFont();
+    }
 
 	void __stdcall RenderSilhouetteWindow()
 	{
@@ -2097,7 +2164,7 @@ namespace
 		RenderDialogueFocusControls();
 		MenuFramework::SeparatorText(Localized("Preset Management", "プリセット管理"));
 		RenderActions();
-		MenuFramework::Text("Cinematic DoF Standalone 1.0.13");
+		MenuFramework::Text("Cinematic DoF Standalone 1.0.16");
 		if (fontPushed) {
 			MenuFramework::PopFont();
 		}
@@ -2152,6 +2219,7 @@ void CDoF::UI::Initialize(Settings a_settings)
 	sneakFocusSettings = LoadSneakFocusSettings();
 	modeSettings = LoadModeSettings();
 	silhouetteSettings = LoadSilhouetteSettings();
+    highlightEffects = LoadHighlightEffectsSettings();
 	depthFrameSettings = LoadDepthFrameSettings();
 	auto photoDefaults = depthFrameSettings;
 	photoDefaults.subjectBreakout = true;
@@ -2164,6 +2232,7 @@ void CDoF::UI::Initialize(Settings a_settings)
 	editingPresetIndex = FindMatchingPreset();
 	DoFRenderer::GetSingleton().SetModeSettings(modeSettings);
 	DoFRenderer::GetSingleton().SetSilhouetteSettings(silhouetteSettings);
+        DoFRenderer::GetSingleton().SetHighlightEffects(highlightEffects);
 	DoFRenderer::GetSingleton().SetDepthFrameSettings(ActiveDepthFrameSettings());
 	ApplyExperimentalTransparency();
 	ApplyTargetFocus();
@@ -2183,6 +2252,7 @@ void CDoF::UI::TryRegister()
 		return;
 	}
 	silhouetteWindow = MenuFramework::AddWindow(RenderSilhouetteWindow, true);
+    highlightsWindow = MenuFramework::AddWindow(RenderHighlightsWindow, true);
 	depthFrameWindow = MenuFramework::AddWindow(RenderDepthFrameWindow, true);
 	if (!silhouetteWindow) {
 		spdlog::warn("SKSE Menu Framework AddWindow is unavailable; using inline silhouette controls");
@@ -2195,7 +2265,7 @@ void CDoF::UI::TryRegister()
 	spdlog::info("Registered SKSE Menu Framework UI (framework API {:.1f})", MenuFramework::GetVersion());
 }
 
-void CDoF::UI::HandleKeyboardKey(std::uint32_t a_keyCode)
+void CDoF::UI::HandleKeyboardKey(std::uint32_t a_keyCode, const std::array<bool,256>& a_heldKeys)
 {
 	std::scoped_lock lock(uiMutex);
 	if (a_keyCode == 0 || a_keyCode > 0xFFu) {
@@ -2215,6 +2285,28 @@ void CDoF::UI::HandleKeyboardKey(std::uint32_t a_keyCode)
 			return;
 		}
 
+        if (hotkeyCaptureTarget == HotkeyCaptureTarget::kHighlights || hotkeyCaptureTarget == HotkeyCaptureTarget::kHighlightsSub) {
+            const auto assigned = (a_keyCode==kBackspaceKey || a_keyCode==kDeleteKey) ? 0u : a_keyCode;
+            const auto previous = hotkeySettings;
+            if (hotkeyCaptureTarget==HotkeyCaptureTarget::kHighlights) hotkeySettings.toggleHighlightsKey=assigned;
+            else hotkeySettings.highlightsSubKey=assigned;
+            if (hotkeySettings.toggleHighlightsKey!=0 && hotkeySettings.toggleHighlightsKey==hotkeySettings.highlightsSubKey) {
+                hotkeySettings=previous;
+                SetStatus("Use different shortcut and sub keys.","ショートカットとサブキーには別のキーを指定してください。");
+                return;
+            }
+            if (hotkeySettings.toggleHighlightsKey!=0 && hotkeySettings.highlightsSubKey==0 &&
+                (hotkeySettings.toggleHighlightsKey==hotkeySettings.toggleDoFKey || hotkeySettings.toggleHighlightsKey==hotkeySettings.toggleSilhouetteKey)) {
+                hotkeySettings=previous;
+                SetStatus("This key is already assigned. Set a sub key first, or choose another key.","そのキーは使用中です。先にサブキーを設定するか、別のキーを選んでください。");
+                return;
+            }
+            const bool saved=SaveHotkeySettings(hotkeySettings);
+            if (!saved) hotkeySettings=previous;
+            hotkeyCaptureTarget=HotkeyCaptureTarget::kNone;
+            SetStatus(saved ? "Highlight shortcut saved." : "Could not save shortcut.",saved ? "光のショートカットを保存しました。" : "ショートカットを保存できませんでした。");
+            return;
+        }
 		const auto previousSettings = hotkeySettings;
 		const auto assignedKey =
 			(a_keyCode == kBackspaceKey || a_keyCode == kDeleteKey) ? 0u : a_keyCode;
@@ -2230,6 +2322,7 @@ void CDoF::UI::HandleKeyboardKey(std::uint32_t a_keyCode)
 				hotkeySettings.toggleDoFKey = 0;
 			}
 		}
+        if (assignedKey!=0 && hotkeySettings.highlightsSubKey==0 && hotkeySettings.toggleHighlightsKey==assignedKey) hotkeySettings.toggleHighlightsKey=0;
 		if (!SaveHotkeySettings(hotkeySettings)) {
 			hotkeySettings = previousSettings;
 			hotkeyCaptureTarget = HotkeyCaptureTarget::kNone;
@@ -2257,9 +2350,20 @@ void CDoF::UI::HandleKeyboardKey(std::uint32_t a_keyCode)
 		return;
 	}
 
+    if (hotkeySettings.toggleHighlightsKey!=0 && a_keyCode==hotkeySettings.toggleHighlightsKey &&
+        (hotkeySettings.highlightsSubKey==0 || a_heldKeys[hotkeySettings.highlightsSubKey])) {
+        auto* ui=RE::UI::GetSingleton();
+        if (ui && (ui->IsMenuOpen(RE::Console::MENU_NAME) || ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME))) return;
+        highlightEffects.enabled=!highlightEffects.enabled;
+        DoFRenderer::GetSingleton().SetHighlightEffects(highlightEffects);
+        SetStatus(highlightEffects.enabled ? "Highlights enabled (not saved)." : "Highlights disabled (not saved).",
+            highlightEffects.enabled ? "光の効果をONにしました（INI未保存）。" : "光の効果をOFFにしました（INI未保存）。");
+        return;
+    }
 	if (hotkeySettings.toggleSilhouetteKey != 0 && a_keyCode == hotkeySettings.toggleSilhouetteKey) {
 		silhouetteSettings.enabled = !silhouetteSettings.enabled;
 		DoFRenderer::GetSingleton().SetSilhouetteSettings(silhouetteSettings);
+        DoFRenderer::GetSingleton().SetHighlightEffects(highlightEffects);
 		SetStatus(
 			silhouetteSettings.enabled ?
 				"Silhouette mode enabled by hotkey (not saved)." :

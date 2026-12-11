@@ -1,4 +1,6 @@
+#include "GalleryIntegration.h"
 #include "DoFRenderer.h"
+#include "SharedComputeBufferRestore.h"
 #include "SubjectMask.h"
 
 #include "TDMIntegration.h"
@@ -114,8 +116,14 @@ namespace
 		float starburstStrongLightSuppression;
 		float starburstHighlightSensitivity;
 		std::array<float, 2> starburstPadding;
+        float reflectionHighlightBoost;
+        float reflectionHighlightThreshold;
+        float highlightGlowStrength;
+        float highlightGlowRadius;
 	};
-	static_assert(sizeof(DoFConstants) == 192);
+	static_assert(sizeof(DoFConstants) == 208);
+    static_assert(offsetof(DoFConstants, reflectionHighlightBoost) == 192);
+    static_assert(offsetof(DoFConstants, reflectionHighlightThreshold) == 196);
 
 	struct alignas(16) SharedConstants
 	{
@@ -778,7 +786,11 @@ bool CDoF::DoFRenderer::CompileShaderSet(
 		std::pair{ std::addressof(a_shaders.tentFilter), "CS_TentFilter" },
 		std::pair{ std::addressof(a_shaders.combiner), "CS_Combiner" },
 		std::pair{ std::addressof(a_shaders.postSmoothing1), "CS_PostSmoothing1" },
-		std::pair{ std::addressof(a_shaders.postSmoothing2AndFocusing), "CS_PostSmoothing2AndFocusing" }
+		std::pair{ std::addressof(a_shaders.postSmoothing2AndFocusing), "CS_PostSmoothing2AndFocusing" },
+        std::pair{ std::addressof(a_shaders.glowExtract), "CS_HighlightGlowExtract" },
+        std::pair{ std::addressof(a_shaders.glowHorizontal), "CS_HighlightGlowHorizontal" },
+        std::pair{ std::addressof(a_shaders.glowVertical), "CS_HighlightGlowVertical" },
+        std::pair{ std::addressof(a_shaders.highlightsOnly), "CS_HighlightsOnly" }
 	};
 
 	for (const auto& [destination, entry] : entries) {
@@ -789,7 +801,7 @@ bool CDoF::DoFRenderer::CompileShaderSet(
 			return false;
 		}
 	}
-	spdlog::info("Compiled all 15 depth-of-field compute passes for {}", a_name);
+	spdlog::info("Compiled all 19 depth-of-field compute passes for {}", a_name);
 	return true;
 }
 
@@ -1159,6 +1171,7 @@ void CDoF::DoFRenderer::CaptureDepthFrameSubjectMask(
 	ID3D11Buffer* maskCB = depthFrameResources_.maskConstants.Get();
 	ID3D11UnorderedAccessView* subjectMask = depthFrameResources_.subjectMask.uav.Get();
 	a_context->CSSetConstantBuffers(4, 1, &maskCB);
+	SharedComputeBufferRestore restoreSharedComputeBuffer{ a_context };
 	a_context->CSSetConstantBuffers(5, 1, &sharedCB);
 	a_context->CSSetShaderResources(12, 1, &a_stencil);
 	a_context->CSSetUnorderedAccessViews(1, 1, &subjectMask, nullptr);
@@ -1743,7 +1756,7 @@ void CDoF::DoFRenderer::ApplySilhouette(RE::RENDER_TARGET a_outputTarget)
 	}
 }
 
-void CDoF::DoFRenderer::ApplyDepthFrame(RE::RENDER_TARGET a_outputTarget, const DepthFrameSettings& a_frameSettings)
+void CDoF::DoFRenderer::ApplyDepthFrame(RE::RENDER_TARGET a_outputTarget, const DepthFrameSettings& a_frameSettings, bool a_prepareOnly)
 {
 	try {
 		const auto renderer = RE::BSGraphics::Renderer::GetSingleton();
@@ -1808,12 +1821,25 @@ void CDoF::DoFRenderer::ApplyDepthFrame(RE::RENDER_TARGET a_outputTarget, const 
 			return;
 		}
 		const auto renderArea = GetActiveRenderArea(context, inputDescription);
+        const bool needsPreparation = !depthFrameShaderReady_ || !depthFrameResources_.colorReady ||
+            depthFrameResources_.device != device || depthFrameResources_.width != renderArea.width ||
+            depthFrameResources_.height != renderArea.height || depthFrameResources_.colorFormat != inputDescription.Format;
+        const auto preparationStarted = std::chrono::steady_clock::now();
 		if (inputDescription.SampleDesc.Count != 1 ||
 			!EnsureDepthFrameResources(device, inputDescription, renderArea.width, renderArea.height)) {
 			depthFrameDisabled_ = true;
 			spdlog::error("Depth frame disabled because its GPU resources could not be created");
 			return;
 		}
+
+        if (a_prepareOnly) {
+            if (needsPreparation) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - preparationStarted);
+                spdlog::info("Depth-frame prewarm completed in {} ms; no frame was drawn", elapsed.count());
+            }
+            return;
+        }
 
 		ComPtr<ID3D11RenderTargetView> currentRTV;
 		ComPtr<ID3D11DepthStencilView> currentDSV;
@@ -1916,6 +1942,7 @@ void CDoF::DoFRenderer::ApplyAfterPostProcessing(RE::RENDER_TARGET a_outputTarge
 	const float direction = IsDepthFrameVisible(depthFrameSettings_) ? 1.0F : -1.0F;
 	lockOnFrameProgress_ = std::clamp(lockOnFrameProgress_ + step * direction, 0.0F, 1.0F);
 	if (lockOnFrameProgress_ <= 0.0F) {
+        ApplyDepthFrame(a_outputTarget, depthFrameSettings_, true);
 		return;
 	}
 
@@ -1933,6 +1960,53 @@ void CDoF::DoFRenderer::ApplyAfterPostProcessing(RE::RENDER_TARGET a_outputTarge
 		frame.opacity *= widthScale;
 	}
 	ApplyDepthFrame(a_outputTarget, frame);
+}
+
+void CDoF::DoFRenderer::SetHighlightEffects(HighlightEffectsSettings value)
+{
+    highlightEffects_=value;
+    highlightsFailed_=false;
+}
+void CDoF::DoFRenderer::ApplyHighlights()
+{
+    if (!highlightEffects_.enabled || highlightsFailed_ || silhouetteSettings_.enabled || IsSilhouetteMenuBlocked()) return;
+    if (highlightEffects_.reflectionHighlightBoost<=0.0F && highlightEffects_.highlightGlowStrength<=0.0F) return;
+    try {
+        const auto renderer=RE::BSGraphics::Renderer::GetSingleton();if(!renderer)return;
+        auto& rd=renderer->GetRuntimeData();
+        auto* device=reinterpret_cast<ID3D11Device*>(rd.forwarder);
+        auto* context=reinterpret_cast<ID3D11DeviceContext*>(rd.context);
+        auto& target=rd.renderTargets[RE::RENDER_TARGETS::kMAIN];
+        auto* depth=renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV;
+        if(!device||!context||!target.texture||!target.SRV||!depth)return;
+        ComPtr<ID3D11RenderTargetView> rtv;ComPtr<ID3D11DepthStencilView> dsv;
+        context->OMGetRenderTargets(1,rtv.GetAddressOf(),dsv.GetAddressOf());
+        D3D11_TEXTURE2D_DESC desc{};target.texture->GetDesc(&desc);
+        auto area=GetActiveRenderArea(context,desc);
+        if(const auto state=RE::BSGraphics::State::GetSingleton();state &&
+            GetGraphicsRuntimeData(*state).dynamicResolutionLock &&
+            (!rtv || rtv.Get()==rd.renderTargets[RE::RENDER_TARGETS::kUNDERWATER_MASK].RTV) &&
+            desc.Width==state->screenWidth && desc.Height==state->screenHeight)
+            area={0U,0U,desc.Width,desc.Height};
+        if(desc.SampleDesc.Count!=1 || !EnsureResources(device,desc,area.width,area.height)) {
+            highlightsFailed_=true;spdlog::error("Independent highlights resources unavailable");return;
+        }
+        UpdateDepthConvention(depth);
+        Settings effect{};
+        effect.highlightBoost=0.0F;
+        effect.keepSkySharp=true;
+        effect.reflectionHighlightBoost=highlightEffects_.reflectionHighlightBoost;
+        effect.reflectionHighlightThreshold=highlightEffects_.reflectionHighlightThreshold;
+        effect.highlightGlowStrength=highlightEffects_.highlightGlowStrength;
+        effect.highlightGlowRadius=highlightEffects_.highlightGlowRadius;
+        OutputMergerRestore restore{context,rtv.Get(),dsv.Get()};
+        context->OMSetRenderTargets(0,nullptr,nullptr);
+        if (!Dispatch(context,target.SRV,depth,depth,effect,nullptr,0.0F,{1.0F,1.0F},desc.Width,desc.Height,area.left,area.top,true)) return;
+        const D3D11_BOX box{0U,0U,0U,area.width,area.height,1U};
+        context->CopySubresourceRegion(target.texture,0,area.left,area.top,0,resources_.output.resource.Get(),0,&box);
+    } catch(const std::exception& error) {
+        highlightsFailed_=true;spdlog::error("Independent highlights disabled: {}",error.what());
+    }
 }
 
 void CDoF::DoFRenderer::ApplyBeforePostProcessing()
@@ -1958,7 +2032,24 @@ void CDoF::DoFRenderer::ApplyBeforePostProcessing()
 	auto effectiveSettings = settings_;
 	auto targetFocusMode = TargetFocusMode::kNone;
 	std::optional<TargetFocusSample> activeTargetFocus;
-	if (targetFocusSettings_.dialogueEnabled) {
+    // A preview session owns focus temporarily; never change saved lens or
+    // target settings. This also avoids the ordinary first-person player pause.
+    if (const auto id=GalleryIntegration::GetPreviewTargetID(); id!=0 && !focusPickerActive_) {
+        if (auto* actor=RE::TESForm::LookupByID<RE::Actor>(id)) {
+            if (const auto focus=GetTargetFocus(RE::NiPointer<RE::TESObjectREFR>{actor},true)) {
+                effectiveSettings=settings_;
+                effectiveSettings.autoFocus=focus->surfaceFocusValid;
+                effectiveSettings.autoFocusOffsetMeters=0.0F;
+                if (focus->surfaceFocusValid) {
+                    effectiveSettings.focusX=focus->focusCoordinate[0];
+                    effectiveSettings.focusY=focus->focusCoordinate[1];
+                } else effectiveSettings.manualFocusMeters=std::clamp(focus->distanceMeters,0.1F,150.0F);
+                activeTargetFocus=focus;
+                targetFocusMode=TargetFocusMode::kGallery;
+            }
+        }
+    }
+	if (targetFocusMode == TargetFocusMode::kNone && targetFocusSettings_.dialogueEnabled) {
 		if (const auto focus = GetDialogueTargetFocus()) {
 			effectiveSettings = dialogueLensSettings_;
 			effectiveSettings.enabled = true;
@@ -2098,10 +2189,14 @@ void CDoF::DoFRenderer::ApplyBeforePostProcessing()
 		// distance with a sampled screen position. Seed only that transition
 		// immediately; preserve the established smoothing between all other modes.
 		if (previousTargetFocusMode == TargetFocusMode::kFirstPersonScreenAF ||
-			targetFocusMode_ == TargetFocusMode::kFirstPersonScreenAF) {
+			targetFocusMode_ == TargetFocusMode::kFirstPersonScreenAF ||
+            previousTargetFocusMode == TargetFocusMode::kGallery || targetFocusMode_ == TargetFocusMode::kGallery) {
 			resources_.focusInitialized = false;
 		}
 		switch (targetFocusMode_) {
+		case TargetFocusMode::kGallery:
+            spdlog::info("Outfit Gallery preview focus activated; saved settings unchanged");
+            break;
 		case TargetFocusMode::kDialogue:
 			if (effectiveSettings.autoFocus) {
 				spdlog::info("Dialogue target focus activated using visible-surface depth at ({:.3f}, {:.3f})",
@@ -2177,6 +2272,50 @@ void CDoF::DoFRenderer::ApplyBeforePostProcessing()
 			effectiveSettings.nearPlaneMaxBlur = 0.0F;
 		}
 	}
+    const auto nearBlurNow = std::chrono::steady_clock::now();
+    const auto nearBlurPrevious = std::exchange(offscreenNearBlurUpdatedAt_, nearBlurNow);
+    const bool offscreenCheck = targetFocusSettings_.suppressOffscreenPlayerNearBlur &&
+        targetFocusSettings_.consoleEnabled && targetFocusSettings_.targetSource == TargetFocusSource::kPlayer &&
+        !followFrameSubject && !normalDoFIdle &&
+        (targetFocusMode == TargetFocusMode::kPlayer || targetFocusMode == TargetFocusMode::kNone);
+    if (offscreenCheck) {
+        const auto player = RE::PlayerCharacter::GetSingleton();
+        const auto camera = RE::PlayerCamera::GetSingleton();
+        const auto niCamera = camera ? FindActiveNiCamera(camera->cameraRoot.get()) : nullptr;
+        if (player && player->Is3DLoaded() && camera && !camera->IsInFirstPerson() && niCamera) {
+            bool bodyInView{};
+            bool hasBodyNodes{};
+            // Test the engine camera frustum, including its near/behind-camera plane.
+            // Screen projection alone can put points behind the lens back inside the UV rectangle.
+            constexpr std::array nodes{ "NPC Head [Head]", "NPC Neck [Neck]", "NPC Spine2 [Spn2]",
+                "NPC Pelvis [Pelv]", "NPC L UpperArm [LUar]", "NPC R UpperArm [RUar]",
+                "NPC L Hand [LHnd]", "NPC R Hand [RHnd]", "NPC L Foot [Lft ]", "NPC R Foot [Rft ]" };
+            const float padding = offscreenPlayerHidden_ ? 8.0F : 12.0F;
+            for (const auto* name : nodes) {
+                const auto node = player->GetNodeByName(RE::BSFixedString(name));
+                if (!node) continue;
+                hasBodyNodes = true;
+                if (niCamera->PointInFrustum(node->world.translate, padding)) {
+                    bodyInView = true;
+                    break;
+                }
+            }
+            // Unknown skeletons keep the original appearance rather than forcing suppression.
+            offscreenPlayerHidden_ = hasBodyNodes && !bodyInView;
+            const float desired = offscreenPlayerHidden_ ? 0.0F : 1.0F;
+            const float elapsed = nearBlurPrevious == decltype(nearBlurPrevious){} ? 0.0F :
+                std::chrono::duration<float>(nearBlurNow - nearBlurPrevious).count();
+            const float step = std::clamp(elapsed / 0.20F, 0.0F, 1.0F);
+            offscreenNearBlurScale_ += std::clamp(desired - offscreenNearBlurScale_, -step, step);
+            effectiveSettings.nearPlaneMaxBlur *= offscreenNearBlurScale_;
+        } else {
+            offscreenNearBlurScale_ = 1.0F;
+            offscreenPlayerHidden_ = false;
+        }
+    } else {
+        offscreenNearBlurScale_ = 1.0F;
+        offscreenPlayerHidden_ = false;
+    }
 	// With normal gameplay DoF disabled, idle frames normally skip the renderer. Force the
 	// existing menu guard during its one-time preparation so shader compilation
 	// and texture creation happen on the first safe gameplay frame, not in the
@@ -2427,7 +2566,7 @@ void CDoF::DoFRenderer::ApplyBeforePostProcessing()
 	}
 }
 
-void CDoF::DoFRenderer::Dispatch(
+bool CDoF::DoFRenderer::Dispatch(
 	ID3D11DeviceContext* a_context,
 	ID3D11ShaderResourceView* a_color,
 	ID3D11ShaderResourceView* a_depth,
@@ -2439,7 +2578,7 @@ void CDoF::DoFRenderer::Dispatch(
 	std::uint32_t a_inputWidth,
 	std::uint32_t a_inputHeight,
 	std::uint32_t a_renderLeft,
-	std::uint32_t a_renderTop)
+	std::uint32_t a_renderTop, bool a_highlightsOnly)
 {
 	const auto requestedTransparencyMode = experimentalTransparencySettings_.enabled ?
 		std::clamp(experimentalTransparencySettings_.mode, 1U, 2U) : 0U;
@@ -2456,7 +2595,7 @@ void CDoF::DoFRenderer::Dispatch(
 		a_targetNearFocusMinimumMeters > 0.0F ?
 			std::max(a_settings.nearFocusRangeMeters, a_targetNearFocusMinimumMeters) :
 			a_settings.nearFocusRangeMeters;
-	const DoFConstants dofData{
+	DoFConstants dofData{
 		.transitionSpeed = resources_.focusInitialized ? a_settings.transitionSpeed : 1.0F,
 		.focusCoordinate = { a_settings.focusX, a_settings.focusY },
 		.manualFocusPlane = a_settings.manualFocusMeters / 1000.0F,
@@ -2505,7 +2644,11 @@ void CDoF::DoFRenderer::Dispatch(
 		.starburstWideFlareSuppression = std::clamp(a_settings.starburstWideFlareSuppression, 0.0F, 1.0F),
 		.starburstStrongLightSuppression = std::clamp(a_settings.starburstStrongLightSuppression, 0.0F, 1.0F),
 		.starburstHighlightSensitivity = std::clamp(a_settings.starburstHighlightSensitivity, 1.0F, 4.0F),
-		.starburstPadding = {}
+		.starburstPadding = {},
+        .reflectionHighlightBoost = a_highlightsOnly ? std::clamp(a_settings.reflectionHighlightBoost, 0.0F, 1.0F) : 0.0F,
+        .reflectionHighlightThreshold = std::clamp(a_settings.reflectionHighlightThreshold, 0.5F, 8.0F),
+        .highlightGlowStrength = a_highlightsOnly ? std::clamp(a_settings.highlightGlowStrength, 0.0F, 4.0F) : 0.0F,
+        .highlightGlowRadius = std::clamp(a_settings.highlightGlowRadius, 8.0F, 80.0F)
 	};
 	const SharedConstants sharedData{
 		.cameraData = GetCameraData(),
@@ -2524,15 +2667,33 @@ void CDoF::DoFRenderer::Dispatch(
 		.padding = {}
 	};
 
+    const UINT glowPixelsX = std::max(1U, (resources_.width + 3U) / 4U);
+    const UINT glowPixelsY = std::max(1U, (resources_.height + 3U) / 4U);
+    if (dofData.highlightGlowStrength > 0.0F && !resources_.highlightGlow.srv && !resources_.highlightGlowFailed) {
+        const auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const bool created = CreateTexture(resources_.device, resources_.highlightGlowSource, format, glowPixelsX, glowPixelsY) &&
+            CreateTexture(resources_.device, resources_.highlightGlowTemporary, format, glowPixelsX, glowPixelsY) &&
+            CreateTexture(resources_.device, resources_.highlightGlow, format, glowPixelsX, glowPixelsY);
+        if (!created) {
+            resources_.highlightGlowSource = {}; resources_.highlightGlowTemporary = {}; resources_.highlightGlow = {};
+            resources_.highlightGlowFailed = true;
+            spdlog::error("Highlight glow resources unavailable; glow bypassed, normal DoF retained");
+        } else {
+            spdlog::info("Created highlight glow buffers: {}x{} (quarter width/height)", glowPixelsX, glowPixelsY);
+        }
+    }
+    if (!resources_.highlightGlow.srv) dofData.highlightGlowStrength = 0.0F;
+
 	if (!UpdateConstantBuffer(a_context, resources_.dofConstants.Get(), &dofData, sizeof(dofData)) ||
 		!UpdateConstantBuffer(a_context, resources_.sharedConstants.Get(), &sharedData, sizeof(sharedData))) {
-		return;
+		return false;
 	}
 
 	ID3D11Buffer* dofCB = resources_.dofConstants.Get();
 	ID3D11Buffer* sharedCB = resources_.sharedConstants.Get();
 	ID3D11SamplerState* sampler = resources_.linearSampler.Get();
 	a_context->CSSetConstantBuffers(1, 1, &dofCB);
+	SharedComputeBufferRestore restoreSharedComputeBuffer{ a_context };
 	a_context->CSSetConstantBuffers(5, 1, &sharedCB);
 	a_context->CSSetSamplers(0, 1, &sampler);
 
@@ -2569,6 +2730,39 @@ void CDoF::DoFRenderer::Dispatch(
 	const UINT eighthHeight = (eighthPixelsY + 7U) >> 3U;
 	const UINT sixteenthWidth = (sixteenthPixelsX + 7U) >> 3U;
 	const UINT sixteenthHeight = (sixteenthPixelsY + 7U) >> 3U;
+
+    // Glow is extracted from the untouched scene, independently of CoC. Generate
+    // before the final pass so focus/detail restoration cannot remove the halo.
+    if (dofData.highlightGlowStrength > 0.0F) {
+        srvs[0] = a_color;
+        srvs[11] = a_skyMaskDepth;
+        uavs[0] = resources_.highlightGlowSource.uav.Get();
+        bindAndDispatch(activeShaders->glowExtract.Get(), (glowPixelsX+7U)/8U, (glowPixelsY+7U)/8U);
+        resetViews();
+        srvs[0] = resources_.highlightGlowSource.srv.Get();
+        uavs[0] = resources_.highlightGlowTemporary.uav.Get();
+        bindAndDispatch(activeShaders->glowHorizontal.Get(), (glowPixelsX+7U)/8U, (glowPixelsY+7U)/8U);
+        resetViews();
+        srvs[0] = resources_.highlightGlowTemporary.srv.Get();
+        uavs[0] = resources_.highlightGlow.uav.Get();
+        bindAndDispatch(activeShaders->glowVertical.Get(), (glowPixelsX+7U)/8U, (glowPixelsY+7U)/8U);
+        resetViews();
+    }
+
+    if (a_highlightsOnly) {
+        srvs[0]=a_color;
+        srvs[10]=dofData.highlightGlowStrength>0.0F ? resources_.highlightGlow.srv.Get() : nullptr;
+        srvs[11]=a_skyMaskDepth;
+        uavs[0]=resources_.output.uav.Get();
+        bindAndDispatch(activeShaders->highlightsOnly.Get(),fullWidth,fullHeight);
+        resetViews();
+        ID3D11Buffer* emptyBuffer=nullptr;ID3D11SamplerState* emptySampler=nullptr;
+        a_context->CSSetConstantBuffers(1,1,&emptyBuffer);
+        a_context->CSSetConstantBuffers(5,1,&emptyBuffer);
+        a_context->CSSetSamplers(0,1,&emptySampler);
+        a_context->CSSetShader(nullptr,nullptr,0);
+        return true;
+    }
 
 	// Update focus.
 	srvs[0] = a_color;
@@ -2707,6 +2901,7 @@ void CDoF::DoFRenderer::Dispatch(
 	// the aligned half-resolution transparency mask. OFF ignores both bindings.
 	srvs[8] = a_color;
 	srvs[9] = resources_.preBlurred.srv.Get();
+    srvs[10] = dofData.highlightGlowStrength > 0.0F ? resources_.highlightGlow.srv.Get() : nullptr;
 	srvs[11] = a_skyMaskDepth;
 	uavs[0] = resources_.output.uav.Get();
 	bindAndDispatch(activeShaders->postSmoothing2AndFocusing.Get(), fullWidth, fullHeight);
@@ -2718,6 +2913,7 @@ void CDoF::DoFRenderer::Dispatch(
 	a_context->CSSetConstantBuffers(5, 1, &nullBuffer);
 	a_context->CSSetSamplers(0, 1, &nullSampler);
 	a_context->CSSetShader(nullptr, nullptr, 0);
+    return true;
 }
 
 bool CDoF::DoFRenderer::DispatchSilhouette(
@@ -2776,6 +2972,7 @@ bool CDoF::DoFRenderer::DispatchSilhouette(
 	ID3D11Buffer* sharedCB = resources_.sharedConstants.Get();
 	ID3D11UnorderedAccessView* output = resources_.output.uav.Get();
 	a_context->CSSetConstantBuffers(2, 1, &silhouetteCB);
+	SharedComputeBufferRestore restoreSharedComputeBuffer{ a_context };
 	a_context->CSSetConstantBuffers(5, 1, &sharedCB);
 	a_context->CSSetShaderResources(11, 1, &a_skyMaskDepth);
 	a_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
@@ -2891,6 +3088,7 @@ bool CDoF::DoFRenderer::DispatchDepthFrame(
 	ID3D11Buffer* sharedCB = depthFrameResources_.sharedConstants.Get();
 	ID3D11UnorderedAccessView* output = depthFrameResources_.output.uav.Get();
 	a_context->CSSetConstantBuffers(3, 1, &frameCB);
+	SharedComputeBufferRestore restoreSharedComputeBuffer{ a_context };
 	a_context->CSSetConstantBuffers(5, 1, &sharedCB);
 	a_context->CSSetShaderResources(0, 1, &a_color);
 	// CoC monochrome uses main depth. The expanded edge can compare both depth inputs.

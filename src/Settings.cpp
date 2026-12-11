@@ -309,6 +309,7 @@ namespace
 			a_section,
 			L"UseFirstPersonScreenAFFallback",
 			a_defaults.useFirstPersonScreenAFFallback);
+        a_defaults.suppressOffscreenPlayerNearBlur = ReadBool(a_section, L"SuppressOffscreenPlayerNearBlur", a_defaults.suppressOffscreenPlayerNearBlur);
 		return a_defaults;
 	}
 
@@ -335,6 +336,7 @@ namespace
 			a_section,
 			L"UseFirstPersonScreenAFFallback",
 			a_settings.useFirstPersonScreenAFFallback) && success;
+        success = WriteBool(a_section, L"SuppressOffscreenPlayerNearBlur", a_settings.suppressOffscreenPlayerNearBlur) && success;
 		return CommitIni(success);
 	}
 }
@@ -655,6 +657,9 @@ CDoF::HotkeySettings CDoF::LoadHotkeySettings()
 	result.toggleSilhouetteKey = std::min(
 		ReadUInt(kHotkeySection, L"ToggleSilhouette", result.toggleSilhouetteKey),
 		0xFFu);
+    result.toggleHighlightsKey = std::min(ReadUInt(kHotkeySection,L"ToggleHighlights",0),0xFFu);
+    result.highlightsSubKey = std::min(ReadUInt(kHotkeySection,L"HighlightsSubKey",0),0xFFu);
+    if (result.highlightsSubKey == result.toggleHighlightsKey) result.highlightsSubKey=0;
 	return result;
 }
 
@@ -667,5 +672,37 @@ bool CDoF::SaveHotkeySettings(const HotkeySettings& a_settings)
 		kHotkeySection,
 		L"ToggleSilhouette",
 		std::min(a_settings.toggleSilhouetteKey, 0xFFu)) && success;
+    success = WriteUInt(kHotkeySection,L"ToggleHighlights",std::min(a_settings.toggleHighlightsKey,0xFFu)) && success;
+    success = WriteUInt(kHotkeySection,L"HighlightsSubKey",std::min(a_settings.highlightsSubKey,0xFFu)) && success;
 	return CommitIni(success);
+}
+
+CDoF::HighlightEffectsSettings CDoF::LoadHighlightEffectsSettings()
+{
+    const IniAccess access;
+    HighlightEffectsSettings result{};
+    const auto section = L"HighlightEffects";
+    const bool independent = ini.GetSection(section) != nullptr;
+    const auto source = independent ? section : kSection;
+    result.reflectionHighlightBoost = Clamp(ReadFloat(source,L"ReflectionHighlightBoost",result.reflectionHighlightBoost),0.0F,1.0F);
+    result.reflectionHighlightThreshold = Clamp(ReadFloat(source,L"ReflectionHighlightThreshold",result.reflectionHighlightThreshold),0.5F,8.0F);
+    result.highlightGlowStrength = Clamp(ReadFloat(source,L"HighlightGlowStrength",result.highlightGlowStrength),0.0F,4.0F);
+    result.highlightGlowRadius = Clamp(ReadFloat(source,L"HighlightGlowRadius",result.highlightGlowRadius),8.0F,80.0F);
+    // Earlier builds enabled highlights by default. Require a fresh explicit
+    // opt-in so even saved ON states from those builds start disabled once.
+    result.enabled = independent && ReadUInt(section,L"EnableStateVersion",0) >= 1 &&
+        ReadBool(section,L"Enabled",false);
+    return result;
+}
+bool CDoF::SaveHighlightEffectsSettings(const HighlightEffectsSettings& value)
+{
+    const IniAccess access;
+    const auto section = L"HighlightEffects";
+    bool ok = WriteBool(section,L"Enabled",value.enabled);
+    ok = WriteUInt(section,L"EnableStateVersion",1) && ok;
+    ok = WriteFloat(section,L"ReflectionHighlightBoost",value.reflectionHighlightBoost) && ok;
+    ok = WriteFloat(section,L"ReflectionHighlightThreshold",value.reflectionHighlightThreshold) && ok;
+    ok = WriteFloat(section,L"HighlightGlowStrength",value.highlightGlowStrength) && ok;
+    ok = WriteFloat(section,L"HighlightGlowRadius",value.highlightGlowRadius) && ok;
+    return CommitIni(ok);
 }

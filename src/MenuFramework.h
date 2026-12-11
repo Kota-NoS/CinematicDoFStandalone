@@ -41,7 +41,8 @@ namespace CDoF::MenuFramework
 	bool SilhouetteIconButton(const char* a_id, bool a_active);
 	bool FocusPickerIconButton(const char* a_id);
 	bool TargetLockIconButton(const char* a_id, bool a_active, bool a_available);
-	bool DepthFrameIconButton(const char* a_id, bool a_active);
+	bool HighlightIconButton(const char* a_id, bool a_active);
+    bool DepthFrameIconButton(const char* a_id, bool a_active);
 	bool SneakIconButton(const char* a_id, bool a_active);
 	FocusPickerResult RenderFocusPicker(float& a_focusX, float& a_focusY);
 	void SameLine();

@@ -1,5 +1,6 @@
 #include "DoFRenderer.h"
 #include "SubjectMask.h"
+#include "DirectDrawInvocation.h"
 #include "DoFUI.h"
 #include "HotkeyInput.h"
 #include "Settings.h"
@@ -9,7 +10,21 @@ namespace
 {
 	std::atomic_bool firstMainPathLogged{ false };
 	std::atomic_bool firstPlayerStencilLogged{ false };
-	std::atomic_bool directDrawHooksInstalled{ false };
+	// Published records are immutable; draw hooks never share one mutable original.
+    struct DirectDrawTable {
+        std::atomic<std::uintptr_t*> table{nullptr};
+        std::array<std::uintptr_t, 4> originals{};
+        std::atomic_uint32_t restorations{0};
+    };
+    std::array<DirectDrawTable, 8> directDrawTables;
+    constexpr std::array<std::size_t, 4> directDrawSlots{12, 13, 20, 21};
+    template <class Function>
+    Function DirectDrawOriginal(std::size_t tableIndex, std::size_t method)
+    {
+        return reinterpret_cast<Function>(directDrawTables[tableIndex].originals[method]);
+    }
+    std::atomic_uint64_t subjectDirectCalls{0}, subjectUnscopedCalls{0};
+
 	std::atomic_uint64_t playerGeometryChecks{ 0 };
 	std::atomic_bool playerGeometryMissLogged{ false };
 	// Skyrim and other render features already use individual stencil bits for
@@ -227,6 +242,8 @@ namespace
 			static std::uint32_t frames = 0;
 			++frames;
 			if (frames % 120 != 0) return;
+            spdlog::info("Subject draw dispatch diagnostics: calls={} outsideSubjectScope={}",
+                subjectDirectCalls.load(), subjectUnscopedCalls.load());
 			spdlog::info("SubjectAudit summary frame={}: eligible={} matched={} lighting={} effect={} draws={} indexed={} instanced={} scopesWithDraws={} multiDrawScopes={}",
 				frames, eligible.load(), matched.load(), lightingMatches.load(), effectMatches.load(), draws.load(),
 				indexed.load(), instanced.load(), scopesWithDraws.load(), multiDrawScopes.load());
@@ -400,6 +417,14 @@ namespace
 	template <class DrawCall>
 	void InvokeDirectDraw(ID3D11DeviceContext* a_context, const char* a_drawName, DrawCall&& a_drawCall)
 	{
+        CDoF::detail::DirectDrawInvocation invocation;
+        if (!invocation.IsOutermost()) {
+            a_drawCall();
+            return;
+        }
+        subjectDirectCalls.fetch_add(1, std::memory_order_relaxed);
+        if (SubjectDrawAudit::lightingScope.context != a_context && SubjectDrawAudit::effectScope.context != a_context)
+            subjectUnscopedCalls.fetch_add(1, std::memory_order_relaxed);
 		SubjectDrawAudit::ObserveDraw(a_context, a_drawName);
 		const bool lighting = PlayerStencilScope<RE::BSShader::Type::Lighting>::BeforeDraw(a_context, a_drawName);
 		const bool effect = !lighting && PlayerStencilScope<RE::BSShader::Type::Effect>::BeforeDraw(a_context, a_drawName);
@@ -418,26 +443,27 @@ namespace
 		}
 	}
 
+    template <std::size_t TableIndex>
 	struct DrawIndexedHook
 	{
 		using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
 		static void STDMETHODCALLTYPE Thunk(ID3D11DeviceContext* a_context, UINT a_indexCount, UINT a_startIndex, INT a_baseVertex)
 		{
-			InvokeDirectDraw(a_context, "DrawIndexed", [&] { function(a_context, a_indexCount, a_startIndex, a_baseVertex); });
+			InvokeDirectDraw(a_context, "DrawIndexed", [&] { DirectDrawOriginal<Function>(TableIndex, 0)(a_context, a_indexCount, a_startIndex, a_baseVertex); });
 		}
-		static inline Function function{};
 	};
 
+    template <std::size_t TableIndex>
 	struct DrawHook
 	{
 		using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
 		static void STDMETHODCALLTYPE Thunk(ID3D11DeviceContext* a_context, UINT a_vertexCount, UINT a_startVertex)
 		{
-			InvokeDirectDraw(a_context, "Draw", [&] { function(a_context, a_vertexCount, a_startVertex); });
+			InvokeDirectDraw(a_context, "Draw", [&] { DirectDrawOriginal<Function>(TableIndex, 1)(a_context, a_vertexCount, a_startVertex); });
 		}
-		static inline Function function{};
 	};
 
+    template <std::size_t TableIndex>
 	struct DrawIndexedInstancedHook
 	{
 		using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
@@ -450,12 +476,12 @@ namespace
 			UINT a_startInstance)
 		{
 			InvokeDirectDraw(a_context, "DrawIndexedInstanced", [&] {
-				function(a_context, a_indexCountPerInstance, a_instanceCount, a_startIndex, a_baseVertex, a_startInstance);
+				DirectDrawOriginal<Function>(TableIndex, 2)(a_context, a_indexCountPerInstance, a_instanceCount, a_startIndex, a_baseVertex, a_startInstance);
 			});
 		}
-		static inline Function function{};
 	};
 
+    template <std::size_t TableIndex>
 	struct DrawInstancedHook
 	{
 		using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
@@ -467,39 +493,86 @@ namespace
 			UINT a_startInstance)
 		{
 			InvokeDirectDraw(a_context, "DrawInstanced", [&] {
-				function(a_context, a_vertexCountPerInstance, a_instanceCount, a_startVertex, a_startInstance);
+				DirectDrawOriginal<Function>(TableIndex, 3)(a_context, a_vertexCountPerInstance, a_instanceCount, a_startVertex, a_startInstance);
 			});
 		}
-		static inline Function function{};
 	};
 
-	void InstallDirectDrawHooks(ID3D11DeviceContext* a_context)
-	{
-		if (!a_context || directDrawHooksInstalled.load(std::memory_order_acquire)) {
-			return;
-		}
-		static std::mutex installMutex;
-		std::scoped_lock lock(installMutex);
-		if (directDrawHooksInstalled.load(std::memory_order_relaxed)) {
-			return;
-		}
-
-		auto vtable = *reinterpret_cast<std::uintptr_t**>(a_context);
-		if (!vtable) {
-			return;
-		}
-		DrawIndexedHook::function = reinterpret_cast<DrawIndexedHook::Function>(vtable[12]);
-		DrawHook::function = reinterpret_cast<DrawHook::Function>(vtable[13]);
-		DrawIndexedInstancedHook::function = reinterpret_cast<DrawIndexedInstancedHook::Function>(vtable[20]);
-		DrawInstancedHook::function = reinterpret_cast<DrawInstancedHook::Function>(vtable[21]);
-
-		REL::safe_write(reinterpret_cast<std::uintptr_t>(vtable + 12), reinterpret_cast<std::uintptr_t>(&DrawIndexedHook::Thunk));
-		REL::safe_write(reinterpret_cast<std::uintptr_t>(vtable + 13), reinterpret_cast<std::uintptr_t>(&DrawHook::Thunk));
-		REL::safe_write(reinterpret_cast<std::uintptr_t>(vtable + 20), reinterpret_cast<std::uintptr_t>(&DrawIndexedInstancedHook::Thunk));
-		REL::safe_write(reinterpret_cast<std::uintptr_t>(vtable + 21), reinterpret_cast<std::uintptr_t>(&DrawInstancedHook::Thunk));
-		directDrawHooksInstalled.store(true, std::memory_order_release);
-		spdlog::info("Installed ID3D11 direct draw hooks on context vtable 0x{:X}", reinterpret_cast<std::uintptr_t>(vtable));
-	}
+    void InstallDirectDrawHooks(ID3D11DeviceContext* a_context)
+    {
+        if (!a_context) return;
+        auto table = *reinterpret_cast<std::uintptr_t**>(a_context);
+        if (!table) return;
+        static const auto hookTables = []<std::size_t... I>(std::index_sequence<I...>) {
+            return std::array{ std::array<std::uintptr_t, 4>{
+                reinterpret_cast<std::uintptr_t>(&DrawIndexedHook<I>::Thunk),
+                reinterpret_cast<std::uintptr_t>(&DrawHook<I>::Thunk),
+                reinterpret_cast<std::uintptr_t>(&DrawIndexedInstancedHook<I>::Thunk),
+                reinterpret_cast<std::uintptr_t>(&DrawInstancedHook<I>::Thunk)}... };
+        }(std::make_index_sequence<8>{});
+        const auto latest = [&]() -> DirectDrawTable* {
+            for (std::size_t i=directDrawTables.size(); i>0; --i) {
+                if (directDrawTables[i-1].table.load(std::memory_order_acquire) == table)
+                    return &directDrawTables[i-1];
+            }
+            return nullptr;
+        };
+        const auto intact = [&](DirectDrawTable* entry) {
+            if (!entry) return false;
+            const auto& hooks = hookTables[static_cast<std::size_t>(entry-directDrawTables.data())];
+            for (std::size_t i=0; i<hooks.size(); ++i)
+                if (table[directDrawSlots[i]] != hooks[i]) return false;
+            return true;
+        };
+        if (intact(latest())) return;
+        static std::mutex installMutex;
+        std::scoped_lock lock(installMutex);
+        auto* previous = latest();
+        if (intact(previous)) return;
+        // Some render wrappers restore their dispatch table to the exact same
+        // originals repeatedly. Reuse that immutable generation: never append
+        // duplicate call chains or exhaust capacity for an identical reset.
+        std::array<std::uintptr_t, 4> currentEntries{};
+        for (std::size_t i=0; i<currentEntries.size(); ++i) {
+            currentEntries[i] = table[directDrawSlots[i]];
+            if (!currentEntries[i]) return;
+        }
+        for (auto& entry : directDrawTables) {
+            if (entry.table.load(std::memory_order_acquire) != table || entry.originals != currentEntries) continue;
+            const auto generation = static_cast<std::size_t>(&entry-directDrawTables.data());
+            const auto& hooks = hookTables[generation];
+            for (std::size_t i=0; i<hooks.size(); ++i)
+                REL::safe_write(reinterpret_cast<std::uintptr_t>(table + directDrawSlots[i]), hooks[i]);
+            const auto count = entry.restorations.fetch_add(1, std::memory_order_relaxed)+1;
+            if (count == 1 || count == 120 || count == 600 || count == 3600)
+                spdlog::info("Subject draw chain reused: generation={} identicalResets={} context={} vtable={}",
+                    generation, count, static_cast<void*>(a_context), static_cast<void*>(table));
+            return;
+        }
+        for (auto& entry : directDrawTables) {
+            if (entry.table.load(std::memory_order_acquire)) continue;
+            const auto generation = static_cast<std::size_t>(&entry-directDrawTables.data());
+            const auto& hooks = hookTables[generation];
+            // Preserve the entire current call chain in a NEW immutable generation.
+            // Never change an older thunk's original: external hooks may still call it.
+            for (std::size_t i=0; i<hooks.size(); ++i) {
+                const auto current = table[directDrawSlots[i]];
+                if (!current) return;
+                entry.originals[i] = current;
+            }
+            entry.table.store(table, std::memory_order_release);
+            for (std::size_t i=0; i<hooks.size(); ++i)
+                REL::safe_write(reinterpret_cast<std::uintptr_t>(table + directDrawSlots[i]), hooks[i]);
+            spdlog::info("Subject draw chain generation {} installed: context={} vtable={} replacement={} originals=({:X},{:X},{:X},{:X})",
+                generation, static_cast<void*>(a_context), static_cast<void*>(table), previous != nullptr,
+                entry.originals[0],entry.originals[1],entry.originals[2],entry.originals[3]);
+            return;
+        }
+        // Bound the chain rather than competing indefinitely with a renderer that
+        // continually rewrites its dispatch table. Keep the last external chain.
+        static std::atomic_bool logged{false};
+        if (!logged.exchange(true)) spdlog::warn("Subject draw chain limit reached; external dispatch preserved and further rehooking stopped");
+    }
 
 	template <RE::BSShader::Type ShaderType>
 	struct PlayerStencilSetupHook
@@ -555,6 +628,7 @@ namespace
 			auto& renderer = CDoF::DoFRenderer::GetSingleton();
 			CDoF::SubjectMask::UpdateLockOnState();
 			CDoF::SubjectMask::CompleteFrame();
+			renderer.ApplyHighlights();
 			renderer.ApplyBeforePostProcessing();
 			function(a_imageSpaceManager, a_unk1, a_target, a_unk2, a_unk3);
 			renderer.ApplyAfterPostProcessing(a_target);
@@ -652,13 +726,14 @@ namespace
 extern "C" __declspec(dllexport) bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 {
 	SetupLogging();
-	spdlog::info("CinematicDoFStandalone loading - 1.0.13");
+	spdlog::info("CinematicDoFStandalone loading - 1.0.16");
 
 	try {
 		SKSE::Init(a_skse, false);
 		SKSE::AllocTrampoline(64);
 		const auto settings = CDoF::LoadSettings();
 		CDoF::DoFRenderer::GetSingleton().SetSettings(settings);
+        CDoF::DoFRenderer::GetSingleton().SetHighlightEffects(CDoF::LoadHighlightEffectsSettings());
 		CDoF::UI::Initialize(settings);
 		if (!SKSE::GetMessagingInterface()->RegisterListener(MessageHandler)) {
 			spdlog::critical("Failed to register SKSE message listener");

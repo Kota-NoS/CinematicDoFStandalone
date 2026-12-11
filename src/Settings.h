@@ -39,6 +39,10 @@ namespace CDoF
 		float nearFarDistanceCompensation{ 3.98F };
 		float bokehBusyFactor{ 0.25F };
 		float highlightBoost{ 0.0F };
+        float reflectionHighlightBoost{ 0.0F };
+        float reflectionHighlightThreshold{ 1.0F };
+        float highlightGlowStrength{ 0.0F };
+        float highlightGlowRadius{ 13.0F };
 		float postBlurSmoothing{ 0.0F };
 		float petzvalStrength{ 0.0F };
 		bool apertureBokeh{ false };
@@ -61,6 +65,17 @@ namespace CDoF
 		float starburstHighlightSensitivity{ 1.0F };
 	};
 
+    struct HighlightEffectsSettings
+    {
+        bool enabled{ false };
+        float reflectionHighlightBoost{ 0.40F };
+        float reflectionHighlightThreshold{ 0.70F };
+        float highlightGlowStrength{ 0.70F };
+        float highlightGlowRadius{ 13.0F };
+    };
+    HighlightEffectsSettings LoadHighlightEffectsSettings();
+    bool SaveHighlightEffectsSettings(const HighlightEffectsSettings& a_settings);
+
 	struct TargetFocusSettings
 	{
 		bool dialogueEnabled{ true };
@@ -70,6 +85,7 @@ namespace CDoF
 		TargetFocusSource targetSource{ TargetFocusSource::kPlayer };
 		float targetFocusOffsetMeters{ 0.0F };
 		bool useFirstPersonScreenAFFallback{ false };
+        bool suppressOffscreenPlayerNearBlur{ true };
 	};
 
 	struct TDMFocusSettings
@@ -150,6 +166,8 @@ namespace CDoF
 		// DirectInput keyboard scan code. 0 means unassigned.
 		std::uint32_t toggleDoFKey{};
 		std::uint32_t toggleSilhouetteKey{};
+        std::uint32_t toggleHighlightsKey{};
+        std::uint32_t highlightsSubKey{};
 	};
 
 	Settings LoadSettings();

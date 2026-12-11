@@ -8,6 +8,10 @@ namespace CDoF::HotkeyInput
 	{
 		void ProcessKeyboardEvents(RE::InputEvent* const* a_events)
 		{
+            static std::array<bool,256> held{};
+            DWORD foregroundProcess{};
+            GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
+            if (foregroundProcess != GetCurrentProcessId()) { held.fill(false); return; }
 			for (auto* event = a_events ? *a_events : nullptr; event; event = event->next) {
 				if (event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton ||
 					event->GetDevice() != RE::INPUT_DEVICE::kKeyboard) {
@@ -15,11 +19,12 @@ namespace CDoF::HotkeyInput
 				}
 
 				auto* button = event->AsButtonEvent();
-				if (!button || !button->IsDown()) {
+				if (!button || button->GetIDCode() >= held.size()) {
 					continue;
 				}
 
-				UI::HandleKeyboardKey(button->GetIDCode());
+				held[button->GetIDCode()] = button->Value() > 0.0F;
+                if (button->IsDown()) UI::HandleKeyboardKey(button->GetIDCode(), held);
 			}
 		}
 

@@ -114,6 +114,7 @@
 #include "Common/Game.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/ReflectionHighlights.hlsli"
 
 RWTexture2D<float4> RWTexOut : register(u0);
 RWTexture2D<float> RWFocus : register(u1);
@@ -177,6 +178,10 @@ cbuffer DoFCB : register(b1)
 	float StarburstWideFlareSuppression;
 	float StarburstStrongLightSuppression;
 	float3 StarburstPadding;
+    float ReflectionHighlightBoost;
+    float ReflectionHighlightThreshold;
+    float HighlightGlowStrength;
+    float HighlightGlowRadius;
 };
 
 cbuffer SilhouetteCB : register(b2)
@@ -1127,21 +1132,21 @@ float3 ConeOverlap(float3 fragment)
 
 float3 AccentuateWhites(float3 fragment, float2 renderUV)
 {
-	if (HighlightBoost <= 0.0f)
-		return fragment;
-	if (GetSkyHighlightEligibility(renderUV) <= 0.0f)
-		return fragment;
+    if (HighlightBoost <= 0.0f && ReflectionHighlightBoost <= 0.0f)
+        return fragment;
+    if (GetSkyHighlightEligibility(renderUV) <= 0.0f)
+        return fragment;
 
-	// The legacy per-channel reciprocal could approach a zero denominator when an
-	// HDR/PBR reflection reached roughly 1 / HighlightBoost. That turned even a
-	// 0.10 setting into an extreme, hue-shifting amplification. Derive one bounded
-	// gain from display-range luminance instead: ordinary highlights keep a similar
-	// response, HDR magnitude cannot increase it further, and colour ratios remain
-	// unchanged. The denominator floor caps the additional gain at 2x.
-	float safeBoost = saturate(HighlightBoost);
-	float referenceLuma = saturate(Color::RGBToLuminance(max(fragment, 0.0f)));
-	float gain = rcp(max(1.001f - safeBoost * referenceLuma, 0.5f));
-	return fragment * gain;
+    float luminance = Color::RGBToLuminance(max(fragment, 0.0f));
+    // Preserve the public 1.0.14 gain exactly when the new control is zero.
+    float legacyGain = HighlightBoost > 0.0f ?
+        rcp(max(1.001f - saturate(HighlightBoost) * saturate(luminance), 0.5f)) : 1.0f;
+    if (ReflectionHighlightBoost <= 0.0f)
+        return fragment * legacyGain;
+    float reflectionGain = ReflectionHighlightGain(luminance, ReflectionHighlightBoost, ReflectionHighlightThreshold);
+    // Add only the new contribution; never multiply two gain stages.
+    float gain = min(legacyGain + reflectionGain - 1.0f, 6.0f);
+    return fragment * gain;
 }
 
 // returns 2 vectors, (x,y) are up vector, (z,w) are right vector.
@@ -1837,6 +1842,8 @@ float4 SampleFarGatherColor(float2 uv, float mip)
 	RWTexOut[DTid] = color;
 }
 
+uint2 HighlightGlowDimensions();
+
 [numthreads(8, 8, 1)] void CS_PostSmoothing1(uint2 DTid : SV_DispatchThreadID) {
 	if (IsOutsideFullResolution(DTid))
 		return;
@@ -1874,6 +1881,14 @@ float4 SampleFarGatherColor(float2 uv, float mip)
 	float moonProtection = GetMoonFarDepthProtection(DTid);
 	color.rgb = lerp(color.rgb, originalColor.rgb, moonProtection);
 
-	RWTexOut[DTid] = float4(color.rgb, 1.0f);
+	if (HighlightGlowStrength > 0.0f) {
+        // t10 is otherwise unused in this pass; the normal far-gather role stays unchanged.
+        uint2 glowDim=HighlightGlowDimensions();
+        float2 glowUV=clamp(uv,0.5f/float2(glowDim),1.0f-0.5f/float2(glowDim));
+        color.rgb+=TexFarGatherColor3.SampleLevel(LinearSampler,glowUV,0).rgb*HighlightGlowStrength;
+    }
+    RWTexOut[DTid] = float4(color.rgb, 1.0f);
 }
 
+
+#include "Common/HighlightGlow.hlsli"

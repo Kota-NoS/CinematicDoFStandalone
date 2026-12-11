@@ -12,6 +12,8 @@ namespace CDoF
 		void SetSettings(Settings a_settings);
 		void SetModeSettings(ModeSettings a_settings);
 		void SetSilhouetteSettings(SilhouetteSettings a_settings);
+        void SetHighlightEffects(HighlightEffectsSettings a_settings);
+        void ApplyHighlights();
 		void SetDepthFrameSettings(DepthFrameSettings a_settings);
 		[[nodiscard]] bool ShouldCaptureDepthFrameSubject() const noexcept;
 		[[nodiscard]] bool ShouldAuditSubjectDraws() const noexcept;
@@ -28,6 +30,8 @@ namespace CDoF
 		void ApplyAfterPostProcessing(RE::RENDER_TARGET a_outputTarget);
 
 	private:
+        HighlightEffectsSettings highlightEffects_{};
+        bool highlightsFailed_{};
 		struct TargetFocusSample
 		{
 			struct GuardSegment
@@ -88,6 +92,10 @@ namespace CDoF
 			Texture cocTileNeighbor;
 			Texture cocBlur1;
 			Texture cocBlur2;
+            Texture highlightGlowSource;
+            Texture highlightGlowTemporary;
+            Texture highlightGlow;
+            bool highlightGlowFailed{ false };
 			ComPtr<ID3D11Buffer> dofConstants;
 			ComPtr<ID3D11Buffer> silhouetteConstants;
 			ComPtr<ID3D11Buffer> depthFrameConstants;
@@ -129,6 +137,10 @@ namespace CDoF
 			ComPtr<ID3D11ComputeShader> combiner;
 			ComPtr<ID3D11ComputeShader> postSmoothing1;
 			ComPtr<ID3D11ComputeShader> postSmoothing2AndFocusing;
+            ComPtr<ID3D11ComputeShader> glowExtract;
+            ComPtr<ID3D11ComputeShader> glowHorizontal;
+            ComPtr<ID3D11ComputeShader> glowVertical;
+            ComPtr<ID3D11ComputeShader> highlightsOnly;
 		};
 
 		bool EnsureResources(
@@ -164,7 +176,7 @@ namespace CDoF
 		bool CreateTexture(ID3D11Device* a_device, Texture& a_texture, DXGI_FORMAT a_format, std::uint32_t a_width, std::uint32_t a_height);
 		bool CreateConstantBuffer(ID3D11Device* a_device, std::uint32_t a_size, ComPtr<ID3D11Buffer>& a_buffer);
 		bool UpdateConstantBuffer(ID3D11DeviceContext* a_context, ID3D11Buffer* a_buffer, const void* a_data, std::uint32_t a_size);
-		void Dispatch(
+		bool Dispatch(
 			ID3D11DeviceContext* a_context,
 			ID3D11ShaderResourceView* a_color,
 			ID3D11ShaderResourceView* a_depth,
@@ -176,7 +188,7 @@ namespace CDoF
 			std::uint32_t a_inputWidth,
 			std::uint32_t a_inputHeight,
 			std::uint32_t a_renderLeft,
-			std::uint32_t a_renderTop);
+			std::uint32_t a_renderTop, bool a_highlightsOnly = false);
 		bool DispatchSilhouette(
 			ID3D11DeviceContext* a_context,
 			ID3D11ShaderResourceView* a_skyMaskDepth,
@@ -201,7 +213,7 @@ namespace CDoF
 		bool IsSilhouetteMenuBlocked() const;
 		void UpdateDepthConvention(ID3D11ShaderResourceView* a_depth);
 		void ApplySilhouette(RE::RENDER_TARGET a_outputTarget);
-		void ApplyDepthFrame(RE::RENDER_TARGET a_outputTarget, const DepthFrameSettings& a_frameSettings);
+		void ApplyDepthFrame(RE::RENDER_TARGET a_outputTarget, const DepthFrameSettings& a_frameSettings, bool a_prepareOnly = false);
 		void CaptureDepthFrameSubjectMask(
 			ID3D11Device* a_device,
 			ID3D11DeviceContext* a_context,
@@ -223,6 +235,7 @@ namespace CDoF
 		enum class TargetFocusMode
 		{
 			kNone,
+            kGallery,
 			kDialogue,
 			kTDMLock,
 			kSneak,
@@ -304,6 +317,9 @@ namespace CDoF
 		bool dialogueOnlyPrewarmed_{ false };
 		bool focusPickerActive_{ false };
 		TargetFocusMode targetFocusMode_{ TargetFocusMode::kNone };
+        float offscreenNearBlurScale_{ 1.0F };
+        bool offscreenPlayerHidden_{};
+        std::chrono::steady_clock::time_point offscreenNearBlurUpdatedAt_{};
 		std::optional<TargetFocusSample> activeDepthFrameTarget_{};
 		std::mutex mutex_;
 	};

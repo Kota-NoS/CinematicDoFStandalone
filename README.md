@@ -1,6 +1,6 @@
-# CinematicDoFStandalone 1.0.13
+# CinematicDoFStandalone 1.0.16
 
-> **1.0.13** adds killmove/dialogue frame conditions, separate Photography Mode settings, and fixes target-lock visibility. See Documentation/RELEASE_1.0.13_JA_EN.md.
+> **1.0.16** fixes subject capture without ReShade and adds optional Outfit Gallery 2.6.3 preview focus integration. See Documentation/RELEASE_1.0.16_JA_EN.md.
 
 ## 日本語
 
